@@ -1,0 +1,415 @@
+name: windows-server-2025-vnc-all-in-one
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_minutes:
+        description: 'Session lifetime in minutes (1-340)'
+        required: false
+        default: '60'
+        type: string
+      vnc_port:
+        description: 'TightVNC RFB port (loopback only)'
+        required: false
+        default: '5900'
+        type: string
+      web_port:
+        description: 'websockify + noVNC local port'
+        required: false
+        default: '6080'
+        type: string
+      audio_port:
+        description: 'Audio HTTP relay local port'
+        required: false
+        default: '6082'
+        type: string
+      vnc_password:
+        description: 'Fallback VNC password (up to 8 ASCII chars)'
+        required: false
+        default: 'Pass1234'
+        type: string
+      enable_quick_tunnel:
+        description: 'Start Cloudflare Quick Tunnels (true/false)'
+        required: false
+        default: 'true'
+        type: string
+      install_vbcable:
+        description: 'Attempt VB-Cable install (true/false)'
+        required: false
+        default: 'true'
+        type: string
+      deep_purge:
+        description: 'Remove heavy unused SDKs/runtimes from C: (true/false)'
+        required: false
+        default: 'true'
+        type: string
+      disable_telemetry:
+        description: 'Disable Microsoft telemetry services and keys (true/false)'
+        required: false
+        default: 'true'
+        type: string
+      allow_no_auth_fallback:
+        description: 'Emergency only: disable VNC auth if direct RFB auth fails (true/false)'
+        required: false
+        default: 'false'
+        type: string
+
+concurrency:
+  group: win25-vnc-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+    working-directory: 'C:\'
+
+env:
+  NOVNC_DIR: 'C:\novnc'
+  CF_STAGED: 'C:\cloudflared-amd64.exe'
+  CF_EXE: 'C:\ProgramData\cloudflared\cloudflared.exe'
+  CF_LOG_WEB: 'C:\cf_web.log'
+  CF_LOG_AUDIO: 'C:\cf_audio.log'
+  WS_LOG: 'C:\websockify.log'
+  WS_ERR: 'C:\websockify.err.log'
+  AUDIO_LOG: 'C:\audio_stream.log'
+  AUDIO_ERR: 'C:\audio_stream.err.log'
+  GUARD_LOG: 'C:\vncguard.log'
+  DIAG_DIR: 'C:\vnc-diag'
+  TIGHTVNC_ROOT: 'C:\Program Files\TightVNC'
+  PY_DEFAULT: 'C:\hostedtoolcache\windows\Python\3.12.10\x64\python.exe'
+
+jobs:
+  desktop:
+    name: Windows Server 2025 Hardened VNC + Audio + Tunnel
+    runs-on: windows-latest
+    timeout-minutes: 350
+    env:
+      RUN_MINUTES: '${{ inputs.run_minutes }}'
+      VNC_PORT: '${{ inputs.vnc_port }}'
+      WEB_PORT: '${{ inputs.web_port }}'
+      AUDIO_PORT: '${{ inputs.audio_port }}'
+      VNC_PASS_INPUT: '${{ inputs.vnc_password }}'
+      ENABLE_TUNNEL: '${{ inputs.enable_quick_tunnel }}'
+      INSTALL_VBCABLE: '${{ inputs.install_vbcable }}'
+      DEEP_PURGE: '${{ inputs.deep_purge }}'
+      DISABLE_TELEMETRY: '${{ inputs.disable_telemetry }}'
+      ALLOW_NO_AUTH_FALLBACK: '${{ inputs.allow_no_auth_fallback }}'
+
+    steps:
+      - name: Hard reset and deep C: purge
+        run: |
+          $ErrorActionPreference = 'SilentlyContinue'
+          New-Item -ItemType Directory -Force -Path $env:DIAG_DIR | Out-Null
+          foreach ($t in @('VncGuard', 'TunnelWeb', 'TunnelAudio')) {
+            Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue
+          }
+          Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue | Stop-Service -Force -ErrorAction SilentlyContinue
+          Get-Process -Name cloudflared, python, tvnserver, winvnc4, ffmpeg -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+          $beforeFree = [math]::Round((Get-PSDrive C).Free / 1GB, 2)
+          if ($env:DEEP_PURGE -eq 'true') {
+            $purgePaths = @(
+              'C:\Android', 'C:\selenium', 'C:\SeleniumWebDrivers', 'C:\Strawberry',
+              'C:\PostgreSQL', 'C:\vcpkg', 'C:\ghcup', 'C:\Miniconda', 'C:\Tools',
+              'C:\Program Files\MongoDB', 'C:\Program Files\MySQL', 'C:\Program Files\R',
+              'C:\Program Files\dotnet', 'C:\Program Files\Microsoft Visual Studio',
+              'C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk',
+              'C:\hostedtoolcache\windows\Ruby', 'C:\hostedtoolcache\windows\stack'
+            )
+            foreach ($p in $purgePaths) {
+              if (Test-Path -LiteralPath $p) {
+                Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+          }
+          $afterFree = [math]::Round((Get-PSDrive C).Free / 1GB, 2)
+          Write-Host "DISK_FREE_GB before=$beforeFree after=$afterFree"
+
+      - name: Neutralize telemetry, tracking and ETLLogs
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if ($env:DISABLE_TELEMETRY -eq 'true') {
+            foreach ($svc in @('DiagTrack', 'dmwappushservice', 'WerSvc', 'MapsBroker', 'wisvc', 'lfsvc')) {
+              Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
+              Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
+            }
+            $policies = @(
+              @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection', 'AllowTelemetry', 0),
+              @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection', 'DisableTelemetry', 1),
+              @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo', 'DisabledByGroupPolicy', 1),
+              @('HKCU:\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\AdvertisingInfo', 'Enabled', 0),
+              @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\System', 'EnableActivityFeed', 0),
+              @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\System', 'PublishUserActivities', 0),
+              @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors', 'DisableLocation', 1),
+              @('HKLM:\SOFTWARE\Policies\Microsoft\SQMClient\Windows', 'CEIPEnable', 0)
+            )
+            foreach ($r in $policies) {
+              New-Item -Path $r[0] -Force -ErrorAction SilentlyContinue | Out-Null
+              New-ItemProperty -Path $r[0] -Name $r[1] -PropertyType DWord -Value $r[2] -Force -ErrorAction SilentlyContinue | Out-Null
+            }
+            Get-ChildItem -Path 'C:\ProgramData\Microsoft\Diagnosis\ETLLogs' -Include *.etl,*.etl.* -Recurse -Force -ErrorAction SilentlyContinue |
+              Remove-Item -Force -ErrorAction SilentlyContinue
+            Write-Host 'Telemetry hardening applied.'
+          }
+
+      - name: Bootstrap Python, audio stack and TightVNC
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $py = @($env:PY_DEFAULT, 'C:\Program Files\Python312\python.exe') |
+            Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if (-not $py) {
+            $dir = 'C:\hostedtoolcache\windows\Python\3.12.10\x64'
+            $zip = 'C:\python312.zip'
+            Invoke-WebRequest 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.zip' -OutFile $zip -UseBasicParsing
+            Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+            Remove-Item -LiteralPath $zip -Force
+            $py = Join-Path $dir 'python.exe'
+          }
+          "PY_EXE=$py" >> $env:GITHUB_ENV
+          $env:PY_EXE = $py
+
+          Set-Service -Name 'Audiosrv' -StartupType Automatic -ErrorAction SilentlyContinue
+          Start-Service -Name 'Audiosrv' -ErrorAction SilentlyContinue
+          Set-Service -Name 'AudioEndpointBuilder' -StartupType Automatic -ErrorAction SilentlyContinue
+          Start-Service -Name 'AudioEndpointBuilder' -ErrorAction SilentlyContinue
+
+          $choco = 'C:\ProgramData\chocolatey\bin\choco.exe'
+          if (Test-Path -LiteralPath $choco) {
+            & $choco install ffmpeg tightvnc -y --no-progress --limit-output --ignore-checksums
+            if ($env:INSTALL_VBCABLE -eq 'true') {
+              & $choco install vb-cable -y --no-progress --limit-output --ignore-checksums
+            }
+          }
+          $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
+
+          $server = Join-Path $env:TIGHTVNC_ROOT 'tvnserver.exe'
+          if (-not (Test-Path -LiteralPath $server)) { throw "tvnserver.exe not found at $server" }
+
+          New-Item -ItemType Directory -Force -Path $env:NOVNC_DIR | Out-Null
+          $zip = 'C:\novnc.zip'
+          Invoke-WebRequest 'https://github.com/novnc/noVNC/archive/refs/tags/v1.5.0.zip' -OutFile $zip -UseBasicParsing
+          Expand-Archive -LiteralPath $zip -DestinationPath 'C:\' -Force
+          Remove-Item -LiteralPath $zip -Force
+          $src = Get-ChildItem -Path 'C:\' -Directory -Filter 'novnc-*' | Select-Object -First 1
+          Copy-Item -Path (Join-Path $src.FullName '*') -Destination $env:NOVNC_DIR -Recurse -Force
+          Copy-Item -Path (Join-Path $env:NOVNC_DIR 'vnc.html') -Destination (Join-Path $env:NOVNC_DIR 'index.html') -Force
+          Remove-Item -LiteralPath $src.FullName -Recurse -Force
+
+          & $py -m pip install --no-cache-dir --quiet --disable-pip-version-check websockify pycryptodome
+
+      - name: Configure TightVNC registry and encrypt password
+        env:
+          VNC_PASS_SECRET: '${{ secrets.VNC_PASSWORD }}'
+          VNC_PASS_ALT: '${{ secrets.TIGHTVNC_PASSWORD }}'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $py = $env:PY_EXE
+          $vncPort = [int]$env:VNC_PORT
+          $raw = @($env:VNC_PASS_SECRET, $env:VNC_PASS_ALT, $env:VNC_PASS_INPUT, 'Pass1234') |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+          $raw = $raw.Trim()
+          $pass8 = if ($raw.Length -gt 8) { $raw.Substring(0, 8) } else { $raw }
+
+          $encLines = @(
+            'import sys',
+            'from Crypto.Cipher import DES',
+            'def rev(b): return sum(((b>>i)&1)<<(7-i) for i in range(8))',
+            'pw = (sys.argv[1] if len(sys.argv)>1 else "Pass1234")[:8].encode("ascii","replace").ljust(8,b"\x00")',
+            'key = bytes.fromhex("E84A2D6B1C9F7035")',
+            'print(DES.new(bytes(rev(x) for x in key), DES.MODE_ECB).encrypt(bytes(rev(x) for x in pw)).hex())'
+          )
+          Set-Content -LiteralPath 'C:\vnc_enc.py' -Value ($encLines -join "`n") -Encoding ASCII
+          $hex = (& $py 'C:\vnc_enc.py' $pass8 | Select-Object -Last 1).Trim()
+          Remove-Item -LiteralPath 'C:\vnc_enc.py' -Force -ErrorAction SilentlyContinue
+          if ($hex.Length -ne 16) { throw "DES encryption failed: $hex" }
+
+          $pwBytes = [byte[]]::new(8)
+          for ($i = 0; $i -lt 8; $i++) { $pwBytes[$i] = [Convert]::ToByte($hex.Substring($i * 2, 2), 16) }
+
+          foreach ($hive in @('HKLM:\SOFTWARE\TightVNC\Server', 'HKCU:\SOFTWARE\TightVNC\Server')) {
+            New-Item -Path $hive -Force | Out-Null
+            Set-ItemProperty -Path $hive -Name 'RfbPort' -Type DWord -Value $vncPort
+            Set-ItemProperty -Path $hive -Name 'AcceptRfbConnections' -Type DWord -Value 1
+            Set-ItemProperty -Path $hive -Name 'AcceptHttpConnections' -Type DWord -Value 0
+            Set-ItemProperty -Path $hive -Name 'UseVncAuthentication' -Type DWord -Value 1
+            Set-ItemProperty -Path $hive -Name 'UseControlAuthentication' -Type DWord -Value 0
+            Set-ItemProperty -Path $hive -Name 'RepeatControlAuthentication' -Type DWord -Value 0
+            Set-ItemProperty -Path $hive -Name 'AllowLoopback' -Type DWord -Value 1
+            Set-ItemProperty -Path $hive -Name 'LoopbackOnly' -Type DWord -Value 1
+            Set-ItemProperty -Path $hive -Name 'UseMirrorDriver' -Type DWord -Value 0
+            Set-ItemProperty -Path $hive -Name 'GrabTransparentWindows' -Type DWord -Value 1
+            Set-ItemProperty -Path $hive -Name 'PollingInterval' -Type DWord -Value 30
+            Set-ItemProperty -Path $hive -Name 'RunControlInterface' -Type DWord -Value 0
+            Set-ItemProperty -Path $hive -Name 'Password' -Type Binary -Value $pwBytes
+            Remove-ItemProperty -Path $hive -Name 'PasswordViewOnly' -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $hive -Name 'ControlPassword' -ErrorAction SilentlyContinue
+          }
+          "VNC_PASS_ACTIVE=$pass8" >> $env:GITHUB_ENV
+          Write-Host "VNC password configured (len=$($pass8.Length), blob_bytes=8)."
+
+      - name: Start TightVNC and verify RFB handshake
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $py = $env:PY_EXE
+          $port = [int]$env:VNC_PORT
+          $server = Join-Path $env:TIGHTVNC_ROOT 'tvnserver.exe'
+
+          function Start-Rfb {
+            Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue | Stop-Service -Force -ErrorAction SilentlyContinue
+            Get-Process -Name tvnserver, winvnc4 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            Start-Process -FilePath $server -ArgumentList '-run' -WorkingDirectory $env:TIGHTVNC_ROOT -WindowStyle Hidden
+            for ($i = 0; $i -lt 20; $i++) {
+              Start-Sleep -Seconds 1
+              if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) { return $true }
+            }
+            return $false
+          }
+
+          if (-not (Start-Rfb)) { throw "TightVNC failed to listen on $port" }
+
+          $probeLines = @(
+            'import socket, sys',
+            'from Crypto.Cipher import DES',
+            'def rev(b): return sum(((b>>i)&1)<<(7-i) for i in range(8))',
+            'host, port, pw = sys.argv[1], int(sys.argv[2]), sys.argv[3][:8]',
+            'key = bytes(rev(x) for x in pw.encode("ascii","replace").ljust(8,b"\x00"))',
+            's = socket.create_connection((host, port), timeout=5)',
+            'ver = s.recv(12)',
+            's.sendall(b"RFB 003.008\n")',
+            'n = s.recv(1)[0]',
+            'types = s.recv(n)',
+            'if 1 in types and 2 not in types: s.sendall(b"\x01"); print("RFB_AUTH=NONE"); sys.exit(0)',
+            'if 2 not in types: print(f"RFB_TYPES={list(types)}"); sys.exit(2)',
+            's.sendall(b"\x02")',
+            'ch = s.recv(16)',
+            'resp = DES.new(key, DES.MODE_ECB).encrypt(ch[:8]) + DES.new(key, DES.MODE_ECB).encrypt(ch[8:16])',
+            's.sendall(resp)',
+            'res = int.from_bytes(s.recv(4), "big")',
+            'print("RFB_RESULT=" + ("OK" if res == 0 else f"FAIL_{res}"))',
+            'sys.exit(0 if res == 0 else 1)'
+          )
+          Set-Content -LiteralPath 'C:\rfb_probe.py' -Value ($probeLines -join "`n") -Encoding ASCII
+          & $py 'C:\rfb_probe.py' '127.0.0.1' "$port" "$env:VNC_PASS_ACTIVE"
+          $rc = $LASTEXITCODE
+          Remove-Item -LiteralPath 'C:\rfb_probe.py' -Force -ErrorAction SilentlyContinue
+
+          if ($rc -ne 0 -and $env:ALLOW_NO_AUTH_FALLBACK -eq 'true') {
+            Write-Warning 'Applying emergency no-auth fallback.'
+            foreach ($hive in @('HKLM:\SOFTWARE\TightVNC\Server', 'HKCU:\SOFTWARE\TightVNC\Server')) {
+              Set-ItemProperty -Path $hive -Name 'UseVncAuthentication' -Type DWord -Value 0
+              Remove-Item -Path $hive -Name 'Password' -ErrorAction SilentlyContinue
+            }
+            if (-not (Start-Rfb)) { throw 'Restart after fallback failed' }
+          } elseif ($rc -ne 0) {
+            throw "RFB authentication failed (code=$rc)."
+          }
+
+      - name: Wake desktop, start guard, audio relay and tunnels
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powercfg /change standby-timeout-ac 0
+          powercfg /change monitor-timeout-ac 0
+          powercfg /change hibernate-timeout-ac 0
+          powercfg /change disk-timeout-ac 0
+          reg add 'HKLM\SOFTWARE\Policies\Microsoft\Windows\Personalization' /v NoLockScreen /t REG_DWORD /d 1 /f | Out-Null
+
+          Invoke-WebRequest 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile $env:CF_STAGED -UseBasicParsing
+          New-Item -ItemType Directory -Force -Path (Split-Path $env:CF_EXE) | Out-Null
+          Copy-Item -LiteralPath $env:CF_STAGED -Destination $env:CF_EXE -Force
+
+          $guardLines = @(
+            '$ErrorActionPreference = "SilentlyContinue"',
+            'while ($true) {',
+            "  if (-not (Get-NetTCPConnection -LocalPort $($env:VNC_PORT) -State Listen)) {",
+            "    Start-Process -FilePath '$($env:TIGHTVNC_ROOT)\tvnserver.exe' -ArgumentList '-run' -WindowStyle Hidden",
+            '    Start-Sleep -Seconds 3',
+            '  }',
+            "  if (-not (Get-NetTCPConnection -LocalPort $($env:WEB_PORT) -State Listen)) {",
+            "    Start-Process -FilePath '$($env:PY_EXE)' -ArgumentList @('-m','websockify','0.0.0.0:$($env:WEB_PORT)','127.0.0.1:$($env:VNC_PORT)','--web=C:\novnc') -WindowStyle Hidden -RedirectStandardOutput '$($env:WS_LOG)' -RedirectStandardError '$($env:WS_ERR)'",
+            '    Start-Sleep -Seconds 3',
+            '  }',
+            '  Start-Sleep -Seconds 10',
+            '}'
+          )
+          Set-Content -LiteralPath 'C:\vncguard.ps1' -Value ($guardLines -join "`r`n") -Encoding ASCII
+
+          $batWeb = "@echo off`r`n`"$($env:CF_EXE)`" tunnel --url http://127.0.0.1:$($env:WEB_PORT) --protocol http2 --edge-ip-version 4 --no-autoupdate --loglevel info > `"$($env:CF_LOG_WEB)`" 2>&1"
+          Set-Content -LiteralPath 'C:\tunnel_web.bat' -Value $batWeb -Encoding ASCII
+
+          $batAudio = "@echo off`r`n`"$($env:CF_EXE)`" tunnel --url http://127.0.0.1:$($env:AUDIO_PORT) --protocol http2 --edge-ip-version 4 --no-autoupdate --loglevel info > `"$($env:CF_LOG_AUDIO)`" 2>&1"
+          Set-Content -LiteralPath 'C:\tunnel_audio.bat' -Value $batAudio -Encoding ASCII
+
+          $audioRelay = @(
+            'import http.server, socketserver, subprocess, sys',
+            'port = int(sys.argv[1])',
+            'class H(http.server.BaseHTTPRequestHandler):',
+            '  def do_GET(self):',
+            '    self.send_response(200)',
+            '    self.send_header("Content-Type", "audio/mpeg")',
+            '    self.send_header("Cache-Control", "no-cache")',
+            '    self.end_headers()',
+            '    cmd = ["ffmpeg","-hide_banner","-loglevel","error","-f","dshow","-i","audio=CABLE Output (VB-Audio Virtual Cable)","-c:a","libmp3lame","-b:a","128k","-f","mp3","pipe:1"]',
+            '    p = subprocess.Popen(cmd, stdout=subprocess.PIPE)',
+            '    try:',
+            '      while True:',
+            '        chunk = p.stdout.read(4096)',
+            '        if not chunk: break',
+            '        self.wfile.write(chunk)',
+            '    except Exception: pass',
+            '    finally: p.kill()',
+            '  def log_message(self, *a): pass',
+            'socketserver.ThreadingTCPServer.allow_reuse_address = True',
+            'with socketserver.ThreadingTCPServer(("0.0.0.0", port), H) as srv: srv.serve_forever()'
+          )
+          Set-Content -LiteralPath 'C:\audio_relay.py' -Value ($audioRelay -join "`n") -Encoding ASCII
+          Start-Process -FilePath $env:PY_EXE -ArgumentList @('C:\audio_relay.py', $env:AUDIO_PORT) -WindowStyle Hidden -RedirectStandardOutput $env:AUDIO_LOG -RedirectStandardError $env:AUDIO_ERR
+
+          $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 6) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
+          $action = New-ScheduledTaskAction -Execute 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\vncguard.ps1'
+          $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+          Register-ScheduledTask -TaskName 'VncGuard' -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+          Start-ScheduledTask -TaskName 'VncGuard'
+
+          if ($env:ENABLE_TUNNEL -eq 'true') {
+            $tWeb = New-ScheduledTaskAction -Execute 'C:\tunnel_web.bat'
+            Register-ScheduledTask -TaskName 'TunnelWeb' -Action $tWeb -Principal $principal -Settings $settings -Force | Out-Null
+            Start-ScheduledTask -TaskName 'TunnelWeb'
+
+            $tAud = New-ScheduledTaskAction -Execute 'C:\tunnel_audio.bat'
+            Register-ScheduledTask -TaskName 'TunnelAudio' -Action $tAud -Principal $principal -Settings $settings -Force | Out-Null
+            Start-ScheduledTask -TaskName 'TunnelAudio'
+          }
+
+      - name: Publish endpoints and hold session
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if ($env:ENABLE_TUNNEL -eq 'true') {
+            $webUrl = $null
+            $audioUrl = $null
+            for ($i = 0; $i -lt 90; $i++) {
+              if (-not $webUrl -and (Test-Path $env:CF_LOG_WEB)) {
+                $rawW = Get-Content $env:CF_LOG_WEB -Raw
+                if ($rawW -match 'https://[a-z0-9-]+\.trycloudflare\.com') { $webUrl = $Matches[0] }
+              }
+              if (-not $audioUrl -and (Test-Path $env:CF_LOG_AUDIO)) {
+                $rawA = Get-Content $env:CF_LOG_AUDIO -Raw
+                if ($rawA -match 'https://[a-z0-9-]+\.trycloudflare\.com') { $audioUrl = $Matches[0] }
+              }
+              if ($webUrl -and $audioUrl) { break }
+              Start-Sleep -Seconds 2
+            }
+            if ($webUrl) {
+              $h = $webUrl -replace '^https?://', ''
+              Write-Host ">>> NOVNC: https://$h/vnc.html?host=$h&port=443&path=websockify&encrypt=1&autoconnect=1&resize=scale"
+            }
+            if ($audioUrl) {
+              Write-Host ">>> AUDIO: $audioUrl/"
+            }
+          }
+          $mins = [int]$env:RUN_MINUTES
+          if ($mins -lt 1) { $mins = 10 } elseif ($mins -gt 340) { $mins = 340 }
+          Start-Sleep -Seconds ($mins * 60)
