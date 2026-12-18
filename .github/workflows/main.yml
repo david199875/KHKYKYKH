@@ -4,47 +4,47 @@ on:
   workflow_dispatch:
     inputs:
       run_minutes:
-        description: 'Session lifetime in minutes (1-340)'
+        description: Session lifetime in minutes (1-340)
         required: false
         default: '60'
         type: string
       vnc_port:
-        description: 'TightVNC RFB port (loopback only)'
+        description: TightVNC RFB port (loopback only)
         required: false
         default: '5900'
         type: string
       web_port:
-        description: 'websockify + noVNC local port'
+        description: websockify + noVNC local port
         required: false
         default: '6080'
         type: string
       audio_port:
-        description: 'Audio HTTP relay local port'
+        description: Audio HTTP relay local port
         required: false
         default: '6082'
         type: string
       vnc_password:
-        description: 'Fallback VNC password (up to 8 ASCII chars)'
+        description: Fallback VNC password (up to 8 ASCII chars)
         required: false
-        default: 'Pass1234'
+        default: Pass1234
         type: string
       enable_quick_tunnel:
-        description: 'Start Cloudflare Quick Tunnels (true/false)'
+        description: Start Cloudflare Quick Tunnels (true/false)
         required: false
         default: 'true'
         type: string
       install_vbcable:
-        description: 'Attempt VB-Cable install (true/false)'
+        description: Attempt VB-Cable install (true/false)
         required: false
         default: 'true'
         type: string
       deep_purge:
-        description: 'Remove heavy unused SDKs/runtimes from C: (true/false)'
+        description: Remove heavy unused SDKs/runtimes from C: (true/false)
         required: false
         default: 'true'
         type: string
       disable_telemetry:
-        description: 'Disable Microsoft telemetry services and keys (true/false)'
+        description: Disable Microsoft telemetry services and keys (true/false)
         required: false
         default: 'true'
         type: string
@@ -61,46 +61,45 @@ concurrency:
 permissions:
   contents: read
 
-defaults:
-  run:
-    shell: pwsh
-    working-directory: 'C:\'
-
 env:
-  NOVNC_DIR: 'C:\novnc'
-  CF_STAGED: 'C:\cloudflared-amd64.exe'
-  CF_EXE: 'C:\ProgramData\cloudflared\cloudflared.exe'
-  CF_LOG_WEB: 'C:\cf_web.log'
-  CF_LOG_AUDIO: 'C:\cf_audio.log'
-  WS_LOG: 'C:\websockify.log'
-  WS_ERR: 'C:\websockify.err.log'
-  AUDIO_LOG: 'C:\audio_stream.log'
-  AUDIO_ERR: 'C:\audio_stream.err.log'
-  GUARD_LOG: 'C:\vncguard.log'
-  DIAG_DIR: 'C:\vnc-diag'
-  TIGHTVNC_ROOT: 'C:\Program Files\TightVNC'
-  PY_DEFAULT: 'C:\hostedtoolcache\windows\Python\3.12.10\x64\python.exe'
+  NOVNC_DIR: C:\novnc
+  CF_STAGED: C:\cloudflared-amd64.exe
+  CF_EXE: C:\ProgramData\cloudflared\cloudflared.exe
+  CF_LOG_WEB: C:\cf_web.log
+  CF_LOG_AUDIO: C:\cf_audio.log
+  WS_LOG: C:\websockify.log
+  WS_ERR: C:\websockify.err.log
+  AUDIO_LOG: C:\audio_stream.log
+  AUDIO_ERR: C:\audio_stream.err.log
+  GUARD_LOG: C:\vncguard.log
+  DIAG_DIR: C:\vnc-diag
+  TIGHTVNC_ROOT: C:\Program Files\TightVNC
+  PY_DEFAULT: C:\hostedtoolcache\windows\Python\3.12.10\x64\python.exe
 
 jobs:
   desktop:
     name: Windows Server 2025 Hardened VNC + Audio + Tunnel
     runs-on: windows-latest
     timeout-minutes: 350
+    defaults:
+      run:
+        shell: pwsh
     env:
-      RUN_MINUTES: '${{ inputs.run_minutes }}'
-      VNC_PORT: '${{ inputs.vnc_port }}'
-      WEB_PORT: '${{ inputs.web_port }}'
-      AUDIO_PORT: '${{ inputs.audio_port }}'
-      VNC_PASS_INPUT: '${{ inputs.vnc_password }}'
-      ENABLE_TUNNEL: '${{ inputs.enable_quick_tunnel }}'
-      INSTALL_VBCABLE: '${{ inputs.install_vbcable }}'
-      DEEP_PURGE: '${{ inputs.deep_purge }}'
-      DISABLE_TELEMETRY: '${{ inputs.disable_telemetry }}'
-      ALLOW_NO_AUTH_FALLBACK: '${{ inputs.allow_no_auth_fallback }}'
+      RUN_MINUTES: ${{ inputs.run_minutes }}
+      VNC_PORT: ${{ inputs.vnc_port }}
+      WEB_PORT: ${{ inputs.web_port }}
+      AUDIO_PORT: ${{ inputs.audio_port }}
+      VNC_PASS_INPUT: ${{ inputs.vnc_password }}
+      ENABLE_TUNNEL: ${{ inputs.enable_quick_tunnel }}
+      INSTALL_VBCABLE: ${{ inputs.install_vbcable }}
+      DEEP_PURGE: ${{ inputs.deep_purge }}
+      DISABLE_TELEMETRY: ${{ inputs.disable_telemetry }}
+      ALLOW_NO_AUTH_FALLBACK: ${{ inputs.allow_no_auth_fallback }}
 
     steps:
       - name: Hard reset and deep C: purge
         run: |
+          Set-Location C:\
           $ErrorActionPreference = 'SilentlyContinue'
           New-Item -ItemType Directory -Force -Path $env:DIAG_DIR | Out-Null
           foreach ($t in @('VncGuard', 'TunnelWeb', 'TunnelAudio')) {
@@ -130,6 +129,7 @@ jobs:
 
       - name: Neutralize telemetry, tracking and ETLLogs
         run: |
+          Set-Location C:\
           $ErrorActionPreference = 'Continue'
           if ($env:DISABLE_TELEMETRY -eq 'true') {
             foreach ($svc in @('DiagTrack', 'dmwappushservice', 'WerSvc', 'MapsBroker', 'wisvc', 'lfsvc')) {
@@ -157,6 +157,7 @@ jobs:
 
       - name: Bootstrap Python, audio stack and TightVNC
         run: |
+          Set-Location C:\
           $ErrorActionPreference = 'Continue'
           $py = @($env:PY_DEFAULT, 'C:\Program Files\Python312\python.exe') |
             Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
@@ -202,9 +203,10 @@ jobs:
 
       - name: Configure TightVNC registry and encrypt password
         env:
-          VNC_PASS_SECRET: '${{ secrets.VNC_PASSWORD }}'
-          VNC_PASS_ALT: '${{ secrets.TIGHTVNC_PASSWORD }}'
+          VNC_PASS_SECRET: ${{ secrets.VNC_PASSWORD }}
+          VNC_PASS_ALT: ${{ secrets.TIGHTVNC_PASSWORD }}
         run: |
+          Set-Location C:\
           $ErrorActionPreference = 'Stop'
           $py = $env:PY_EXE
           $vncPort = [int]$env:VNC_PORT
@@ -252,6 +254,7 @@ jobs:
 
       - name: Start TightVNC and verify RFB handshake
         run: |
+          Set-Location C:\
           $ErrorActionPreference = 'Continue'
           $py = $env:PY_EXE
           $port = [int]$env:VNC_PORT
@@ -310,6 +313,7 @@ jobs:
 
       - name: Wake desktop, start guard, audio relay and tunnels
         run: |
+          Set-Location C:\
           $ErrorActionPreference = 'Stop'
           powercfg /change standby-timeout-ac 0
           powercfg /change monitor-timeout-ac 0
@@ -386,6 +390,7 @@ jobs:
 
       - name: Publish endpoints and hold session
         run: |
+          Set-Location C:\
           $ErrorActionPreference = 'Continue'
           if ($env:ENABLE_TUNNEL -eq 'true') {
             $webUrl = $null
